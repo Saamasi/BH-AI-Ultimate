@@ -1,0 +1,511 @@
+//@version=6
+indicator("BH-AI Ultimate v1.0", overlay=true)
+
+//==================================================
+// INPUT
+//==================================================
+groupTrend = "Trend Engine"
+groupVol = "Volume Engine"
+groupRisk = "Risk Engine"
+groupStruct = "Structure Engine"
+groupLiq = "Liquidity Sweep"
+groupOB = "Order Block"
+groupFVG = "Fair Value Gap"
+groupWyckoff = "Wyckoff"
+groupDash = "Dashboard"
+
+ema20Len = input.int(20, "EMA 20", minval=1, group=groupTrend)
+ema50Len = input.int(50, "EMA 50", minval=1, group=groupTrend)
+ema200Len = input.int(200, "EMA 200", minval=1, group=groupTrend)
+
+rvolLen = input.int(20, "RVOL Length", minval=2, group=groupVol)
+spikeMultiplier = input.float(2.0, "Volume Spike Multiplier", step=0.1, group=groupVol)
+
+atrLen = input.int(14, "ATR Length", minval=1, group=groupRisk)
+atrMaLen = input.int(20, "ATR Average Length", minval=1, group=groupRisk)
+
+bosLeft = input.int(3, "Swing Pivot Left", minval=1, group=groupStruct)
+bosRight = input.int(3, "Swing Pivot Right", minval=1, group=groupStruct)
+chochVolFilter = input.float(1.5, "CHoCH Min RVOL", step=0.1, group=groupStruct)
+chochAtrFilter = input.float(1.0, "CHoCH Min ATR Ratio", step=0.1, group=groupStruct)
+
+showSweep = input.bool(true, "Show Liquidity Sweep Labels", group=groupLiq)
+
+obLookback = input.int(15, "OB Scan Lookback (bars)", minval=3, group=groupOB)
+maxOBBoxes = input.int(3, "Max Active OB per Side", minval=1, maxval=10, group=groupOB)
+obMitigationMode = input.string("Wick", "Mitigation Mode", options=["Wick", "Close"], group=groupOB)
+showOB = input.bool(true, "Show Order Block Boxes", group=groupOB)
+
+minFvgAtrRatio = input.float(0.0, "Min FVG Size (x ATR)", minval=0.0, step=0.1, group=groupFVG)
+maxFVGBoxes = input.int(3, "Max Active FVG per Side", minval=1, maxval=10, group=groupFVG)
+fvgMitigationMode = input.string("Full", "Mitigation Mode", options=["Full", "50%"], group=groupFVG)
+showFVG = input.bool(true, "Show FVG Boxes", group=groupFVG)
+
+rangeLen = input.int(20, "Range Lookback", minval=5, group=groupWyckoff)
+rangeAtrMultiplier = input.float(3.0, "Max Range Width (x ATR)", step=0.1, group=groupWyckoff)
+springVolThreshold = input.float(1.5, "Spring/UT Min RVOL", step=0.1, group=groupWyckoff)
+phaseWindow = input.int(30, "Phase Confirmation Window (bars)", minval=5, group=groupWyckoff)
+showWyckoff = input.bool(true, "Show Wyckoff Labels/Zone", group=groupWyckoff)
+
+showDashboard = input.bool(true, "Show Dashboard", group=groupDash)
+dashPosition = input.string("Top Right", "Position", options=["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group=groupDash)
+dashTextSize = input.string("Small", "Text Size", options=["Tiny", "Small", "Normal"], group=groupDash)
+
+//==================================================
+// EMA
+//==================================================
+ema20 = ta.ema(close, ema20Len)
+ema50 = ta.ema(close, ema50Len)
+ema200 = ta.ema(close, ema200Len)
+
+plot(ema20, "EMA20", color=color.lime, linewidth=2)
+plot(ema50, "EMA50", color=color.orange, linewidth=2)
+plot(ema200, "EMA200", color=color.red, linewidth=2)
+
+//==================================================
+// TREND ENGINE
+//==================================================
+bullTrend = ema20 > ema50 and ema50 > ema200
+bearTrend = ema20 < ema50 and ema50 < ema200
+
+trendScore = 0
+if ema20 > ema50
+    trendScore := trendScore + 20
+if ema50 > ema200
+    trendScore := trendScore + 20
+if close > ema20
+    trendScore := trendScore + 20
+if ema20 > ema20[1]
+    trendScore := trendScore + 20
+if ema50 > ema50[1]
+    trendScore := trendScore + 20
+
+//==================================================
+// MANUAL OBV
+//==================================================
+var float obv = 0
+if bar_index > 0
+    if close > close[1]
+        obv := obv + volume
+    else if close < close[1]
+        obv := obv - volume
+    else
+        obv := obv
+
+//==================================================
+// RVOL
+//==================================================
+avgVolume = ta.sma(volume, rvolLen)
+rvol = 0.0
+if avgVolume != 0
+    rvol := volume / avgVolume
+
+volumeSpike = volume > avgVolume * spikeMultiplier
+
+volumeScore = 50
+if rvol >= 2
+    volumeScore := volumeScore + 20
+else if rvol >= 1.5
+    volumeScore := volumeScore + 10
+if volumeSpike
+    volumeScore := volumeScore + 20
+if volumeScore > 100
+    volumeScore := 100
+
+//==================================================
+// ATR / RISK ENGINE
+//==================================================
+atrValue = ta.atr(atrLen)
+atrAvg = ta.sma(atrValue, atrMaLen)
+atrRatio = atrAvg != 0 ? atrValue / atrAvg : 1.0
+
+riskScore = 100
+if atrRatio > 2.0
+    riskScore := 20
+else if atrRatio > 1.5
+    riskScore := 40
+else if atrRatio > 1.2
+    riskScore := 60
+else if atrRatio > 1.0
+    riskScore := 80
+
+//==================================================
+// STRUCTURE ENGINE (v0.6 REFACTOR)
+// State machine: structureState persists across bars
+//   1  = bullish structure confirmed
+//  -1  = bearish structure confirmed
+//   0  = neutral / undefined (pre-first BOS)
+//==================================================
+ph = ta.pivothigh(high, bosLeft, bosRight)
+pl = ta.pivotlow(low, bosLeft, bosRight)
+
+var float lastSwingHigh = na
+var float lastSwingLow = na
+var bool highSwept = false
+var bool lowSwept = false
+
+if not na(ph)
+    lastSwingHigh := ph
+    highSwept := false
+
+if not na(pl)
+    lastSwingLow := pl
+    lowSwept := false
+
+// --- raw structural breaks (close beyond last confirmed swing) ---
+bullBreak = not na(lastSwingHigh) and close > lastSwingHigh and close[1] <= lastSwingHigh
+bearBreak = not na(lastSwingLow) and close < lastSwingLow and close[1] >= lastSwingLow
+
+// --- filtered validity (volume + volatility confirmation) ---
+validBullBreak = bullBreak and rvol >= chochVolFilter and atrRatio >= chochAtrFilter
+validBearBreak = bearBreak and rvol >= chochVolFilter and atrRatio >= chochAtrFilter
+
+var int structureState = 0
+
+// BOS = continuation in the direction of current state (or first break from neutral)
+bullBos = validBullBreak and structureState >= 0
+bearBos = validBearBreak and structureState <= 0
+
+// CHoCH = break against the prevailing confirmed state
+bullChoch = validBullBreak and structureState == -1
+bearChoch = validBearBreak and structureState == 1
+
+// commit new state AFTER classifying BOS/CHoCH against the previous state
+if validBullBreak
+    structureState := 1
+if validBearBreak
+    structureState := -1
+
+structureScore = bullChoch ? 100 : bearChoch ? 0 : bullBos ? 85 : bearBos ? 15 : structureState == 1 ? 65 : structureState == -1 ? 35 : 50
+
+plotshape(bullBos, title="Bull BOS", style=shape.labelup, text="BOS", location=location.belowbar, color=color.green, textcolor=color.white, size=size.tiny)
+plotshape(bearBos, title="Bear BOS", style=shape.labeldown, text="BOS", location=location.abovebar, color=color.red, textcolor=color.white, size=size.tiny)
+plotshape(bullChoch, title="Bull CHoCH", style=shape.flag, location=location.belowbar, color=color.teal, size=size.tiny, text="CH")
+plotshape(bearChoch, title="Bear CHoCH", style=shape.flag, location=location.abovebar, color=color.maroon, size=size.tiny, text="CH")
+
+//==================================================
+// LIQUIDITY SWEEP MODULE (v0.6 NEW)
+// Wick trades through a prior swing but closes back inside it
+// = stop-hunt / liquidity grab, one signal per swing until it updates
+//==================================================
+bearishSweep = not na(lastSwingHigh) and high > lastSwingHigh and close < lastSwingHigh and not highSwept
+bullishSweep = not na(lastSwingLow) and low < lastSwingLow and close > lastSwingLow and not lowSwept
+
+if bearishSweep
+    highSwept := true
+if bullishSweep
+    lowSwept := true
+
+liquidityScore = bullishSweep ? 100 : bearishSweep ? 0 : 50
+
+plotshape(showSweep and bullishSweep, title="Bullish Liquidity Sweep", style=shape.triangleup, location=location.belowbar, color=color.blue, size=size.tiny, text="LQ")
+plotshape(showSweep and bearishSweep, title="Bearish Liquidity Sweep", style=shape.triangledown, location=location.abovebar, color=color.purple, size=size.tiny, text="LQ")
+
+//==================================================
+// ORDER BLOCK ENGINE (v0.7 NEW)
+// Last opposite-colored candle before a confirmed structural break (BOS/CHoCH)
+// Bullish OB = last bearish candle before validBullBreak
+// Bearish OB = last bullish candle before validBearBreak
+// Boxes are tracked in arrays, capped at maxOBBoxes per side, removed on mitigation
+//==================================================
+var box[] bullOBBoxes = array.new<box>()
+var box[] bearOBBoxes = array.new<box>()
+
+// --- find nearest opposite candle before this bar and create a box ---
+findAndDrawOB(bool trigger, bool wantBearishCandle) =>
+    float obTop = na
+    float obBottom = na
+    int obLeft = na
+    if trigger
+        for i = 1 to obLookback
+            bool isBearishCandle = close[i] < open[i]
+            bool isBullishCandle = close[i] > open[i]
+            bool matched = wantBearishCandle ? isBearishCandle : isBullishCandle
+            if matched and na(obTop)
+                obTop := high[i]
+                obBottom := low[i]
+                obLeft := bar_index[i]
+    [obTop, obBottom, obLeft]
+
+[bullTop, bullBottom, bullLeft] = findAndDrawOB(bullBos or bullChoch, true)
+[bearTop, bearBottom, bearLeft] = findAndDrawOB(bearBos or bearChoch, false)
+
+if not na(bullTop)
+    newBox = box.new(left=bullLeft, top=bullTop, bottom=bullBottom, right=bar_index + 20, bgcolor=color.new(color.lime, 80), border_color=color.lime, extend=extend.none)
+    array.push(bullOBBoxes, newBox)
+    if array.size(bullOBBoxes) > maxOBBoxes
+        box.delete(array.shift(bullOBBoxes))
+
+if not na(bearTop)
+    newBox = box.new(left=bearLeft, top=bearTop, bottom=bearBottom, right=bar_index + 20, bgcolor=color.new(color.red, 80), border_color=color.red, extend=extend.none)
+    array.push(bearOBBoxes, newBox)
+    if array.size(bearOBBoxes) > maxOBBoxes
+        box.delete(array.shift(bearOBBoxes))
+
+// --- extend & mitigate bullish OB boxes ---
+if array.size(bullOBBoxes) > 0
+    for i = array.size(bullOBBoxes) - 1 to 0
+        b = array.get(bullOBBoxes, i)
+        bool mitigated = obMitigationMode == "Close" ? close < box.get_bottom(b) : low < box.get_bottom(b)
+        if mitigated
+            box.delete(b)
+            array.remove(bullOBBoxes, i)
+        else
+            box.set_right(b, bar_index)
+
+// --- extend & mitigate bearish OB boxes ---
+if array.size(bearOBBoxes) > 0
+    for i = array.size(bearOBBoxes) - 1 to 0
+        b = array.get(bearOBBoxes, i)
+        bool mitigated = obMitigationMode == "Close" ? close > box.get_top(b) : high > box.get_top(b)
+        if mitigated
+            box.delete(b)
+            array.remove(bearOBBoxes, i)
+        else
+            box.set_right(b, bar_index)
+
+if not showOB
+    if array.size(bullOBBoxes) > 0
+        for i = 0 to array.size(bullOBBoxes) - 1
+            box.set_bgcolor(array.get(bullOBBoxes, i), color.new(color.lime, 100))
+            box.set_border_color(array.get(bullOBBoxes, i), color.new(color.lime, 100))
+    if array.size(bearOBBoxes) > 0
+        for i = 0 to array.size(bearOBBoxes) - 1
+            box.set_bgcolor(array.get(bearOBBoxes, i), color.new(color.red, 100))
+            box.set_border_color(array.get(bearOBBoxes, i), color.new(color.red, 100))
+
+// --- OB confluence score: unmitigated OB in line with current structure state ---
+bullOBActive = array.size(bullOBBoxes) > 0
+bearOBActive = array.size(bearOBBoxes) > 0
+
+obScore = 50
+if bullOBActive and structureState == 1
+    obScore := 100
+else if bearOBActive and structureState == -1
+    obScore := 0
+else if bullOBActive
+    obScore := 65
+else if bearOBActive
+    obScore := 35
+
+//==================================================
+// FAIR VALUE GAP ENGINE (v0.8 NEW)
+// 3-candle imbalance: A (2 bars back) - B (1 bar back) - C (current)
+// Bullish FVG: low[0] > high[2]   → gap zone [high[2], low[0]]
+// Bearish FVG: high[0] < low[2]   → gap zone [high[0], low[2]]
+//==================================================
+var box[] bullFVGBoxes = array.new<box>()
+var box[] bearFVGBoxes = array.new<box>()
+
+bullFvgRaw = low > high[2]
+bearFvgRaw = high < low[2]
+
+bullFvgSize = low - high[2]
+bearFvgSize = low[2] - high
+
+bullFvgValid = bullFvgRaw and bullFvgSize >= atrValue * minFvgAtrRatio
+bearFvgValid = bearFvgRaw and bearFvgSize >= atrValue * minFvgAtrRatio
+
+if bullFvgValid
+    newFvgBox = box.new(left=bar_index[2], top=low, bottom=high[2], right=bar_index + 20, bgcolor=color.new(color.aqua, 82), border_color=color.new(color.aqua, 40))
+    array.push(bullFVGBoxes, newFvgBox)
+    if array.size(bullFVGBoxes) > maxFVGBoxes
+        box.delete(array.shift(bullFVGBoxes))
+
+if bearFvgValid
+    newFvgBox = box.new(left=bar_index[2], top=low[2], bottom=high, right=bar_index + 20, bgcolor=color.new(color.orange, 82), border_color=color.new(color.orange, 40))
+    array.push(bearFVGBoxes, newFvgBox)
+    if array.size(bearFVGBoxes) > maxFVGBoxes
+        box.delete(array.shift(bearFVGBoxes))
+
+// --- extend & mitigate bullish FVG boxes ---
+if array.size(bullFVGBoxes) > 0
+    for i = array.size(bullFVGBoxes) - 1 to 0
+        b = array.get(bullFVGBoxes, i)
+        float bTop = box.get_top(b)
+        float bBottom = box.get_bottom(b)
+        float bMid = (bTop + bBottom) / 2
+        bool mitigated = fvgMitigationMode == "50%" ? low < bMid : low < bBottom
+        if mitigated
+            box.delete(b)
+            array.remove(bullFVGBoxes, i)
+        else
+            box.set_right(b, bar_index)
+
+// --- extend & mitigate bearish FVG boxes ---
+if array.size(bearFVGBoxes) > 0
+    for i = array.size(bearFVGBoxes) - 1 to 0
+        b = array.get(bearFVGBoxes, i)
+        float bTop = box.get_top(b)
+        float bBottom = box.get_bottom(b)
+        float bMid = (bTop + bBottom) / 2
+        bool mitigated = fvgMitigationMode == "50%" ? high > bMid : high > bTop
+        if mitigated
+            box.delete(b)
+            array.remove(bearFVGBoxes, i)
+        else
+            box.set_right(b, bar_index)
+
+if not showFVG
+    if array.size(bullFVGBoxes) > 0
+        for i = 0 to array.size(bullFVGBoxes) - 1
+            box.set_bgcolor(array.get(bullFVGBoxes, i), color.new(color.aqua, 100))
+            box.set_border_color(array.get(bullFVGBoxes, i), color.new(color.aqua, 100))
+    if array.size(bearFVGBoxes) > 0
+        for i = 0 to array.size(bearFVGBoxes) - 1
+            box.set_bgcolor(array.get(bearFVGBoxes, i), color.new(color.orange, 100))
+            box.set_border_color(array.get(bearFVGBoxes, i), color.new(color.orange, 100))
+
+// --- FVG confluence score: unmitigated FVG in line with current structure state ---
+bullFVGActive = array.size(bullFVGBoxes) > 0
+bearFVGActive = array.size(bearFVGBoxes) > 0
+
+fvgScore = 50
+if bullFVGActive and structureState == 1
+    fvgScore := 100
+else if bearFVGActive and structureState == -1
+    fvgScore := 0
+else if bullFVGActive
+    fvgScore := 65
+else if bearFVGActive
+    fvgScore := 35
+
+//==================================================
+// WYCKOFF ENGINE (v0.9 NEW)
+// Simplified schematic: trading-range detection + Spring / Upthrust
+// (liquidity test of the range boundary that fails and reverses back inside)
+// feeding an Accumulation / Distribution / Markup / Markdown / Ranging phase read
+//==================================================
+rangeHigh = ta.highest(high, rangeLen)
+rangeLow = ta.lowest(low, rangeLen)
+rangeWidth = rangeHigh - rangeLow
+isConsolidating = rangeWidth <= atrAvg * rangeAtrMultiplier
+
+wyckoffSpring = low < rangeLow[1] and close > rangeLow[1] and rvol >= springVolThreshold and isConsolidating[1]
+wyckoffUpthrust = high > rangeHigh[1] and close < rangeHigh[1] and rvol >= springVolThreshold and isConsolidating[1]
+
+var int lastSpringBar = na
+var int lastUpthrustBar = na
+if wyckoffSpring
+    lastSpringBar := bar_index
+if wyckoffUpthrust
+    lastUpthrustBar := bar_index
+
+recentSpring = not na(lastSpringBar) and (bar_index - lastSpringBar) <= phaseWindow
+recentUpthrust = not na(lastUpthrustBar) and (bar_index - lastUpthrustBar) <= phaseWindow
+
+wyckoffPhase = isConsolidating and recentSpring and structureState != -1 ? "Accumulation" : isConsolidating and recentUpthrust and structureState != 1 ? "Distribution" : not isConsolidating and structureState == 1 ? "Markup" : not isConsolidating and structureState == -1 ? "Markdown" : isConsolidating ? "Ranging" : "Neutral"
+
+wyckoffScore = wyckoffPhase == "Markup" ? 100 : wyckoffPhase == "Accumulation" ? 85 : wyckoffPhase == "Ranging" ? 50 : wyckoffPhase == "Neutral" ? 50 : wyckoffPhase == "Distribution" ? 15 : 0
+
+plotshape(showWyckoff and wyckoffSpring, title="Wyckoff Spring", style=shape.labelup, text="SPRING", location=location.belowbar, color=color.new(color.lime, 0), textcolor=color.black, size=size.tiny)
+plotshape(showWyckoff and wyckoffUpthrust, title="Wyckoff Upthrust", style=shape.labeldown, text="UT", location=location.abovebar, color=color.new(color.red, 0), textcolor=color.white, size=size.tiny)
+
+var label wyckoffPhaseLabel = na
+var string prevPhase = na
+if showWyckoff and wyckoffPhase != prevPhase
+    label.delete(wyckoffPhaseLabel)
+    labelColor = wyckoffPhase == "Markup" or wyckoffPhase == "Accumulation" ? color.lime : wyckoffPhase == "Markdown" or wyckoffPhase == "Distribution" ? color.red : color.gray
+    wyckoffPhaseLabel := label.new(bar_index, high + atrValue, wyckoffPhase, style=label.style_label_down, color=labelColor, textcolor=color.white, size=size.small)
+    prevPhase := wyckoffPhase
+
+bgcolor(showWyckoff and isConsolidating ? color.new(color.gray, 92) : na, title="Wyckoff Range Zone")
+
+//==================================================
+// AI SCORE (weights rebalanced for Wyckoff module)
+//==================================================
+aiScore = math.round(trendScore*0.10 + volumeScore*0.10 + riskScore*0.10 + structureScore*0.15 + liquidityScore*0.10 + obScore*0.10 + fvgScore*0.15 + wyckoffScore*0.20)
+
+//==================================================
+// FINAL SIGNAL CLASSIFICATION (v1.0)
+//   80-100 STRONG BUY | 65-79 BUY | 35-64 NEUTRAL | 20-34 SELL | 0-19 STRONG SELL
+//==================================================
+strongBuySignal = aiScore >= 80
+buySignal = aiScore >= 65 and aiScore < 80
+sellSignal = aiScore >= 20 and aiScore < 35
+strongSellSignal = aiScore < 20
+
+signalText = strongBuySignal ? "STRONG BUY" : buySignal ? "BUY" : strongSellSignal ? "STRONG SELL" : sellSignal ? "SELL" : "NEUTRAL"
+signalColor = strongBuySignal ? color.new(color.green, 0) : buySignal ? color.new(color.lime, 30) : strongSellSignal ? color.new(color.red, 0) : sellSignal ? color.new(color.orange, 30) : color.new(color.gray, 40)
+
+plotshape(volumeSpike, title="Volume Spike", style=shape.triangleup, location=location.belowbar, color=color.aqua, size=size.tiny)
+plotshape(strongBuySignal, title="AI Strong Buy", style=shape.circle, location=location.belowbar, color=color.green, size=size.tiny)
+plotshape(buySignal, title="AI Buy", style=shape.triangleup, location=location.belowbar, color=color.lime, size=size.tiny)
+plotshape(sellSignal, title="AI Sell", style=shape.triangledown, location=location.abovebar, color=color.orange, size=size.tiny)
+plotshape(strongSellSignal, title="AI Strong Sell", style=shape.circle, location=location.abovebar, color=color.red, size=size.tiny)
+
+//==================================================
+// DASHBOARD (v1.0 NEW)
+//==================================================
+scoreColor(float s) =>
+    s >= 65 ? color.new(color.green, 75) : s < 35 ? color.new(color.red, 75) : color.new(color.gray, 82)
+
+dashPos = dashPosition == "Top Right" ? position.top_right : dashPosition == "Top Left" ? position.top_left : dashPosition == "Bottom Right" ? position.bottom_right : position.bottom_left
+dashSize = dashTextSize == "Tiny" ? size.tiny : dashTextSize == "Normal" ? size.normal : size.small
+
+var table dashTable = table.new(position=dashPos, columns=2, rows=12, border_width=1, border_color=color.new(color.gray, 60), frame_width=1, frame_color=color.new(color.gray, 40))
+
+directionalBull = (trendScore >= 65 ? 1 : 0) + (structureScore >= 65 ? 1 : 0) + (liquidityScore >= 65 ? 1 : 0) + (obScore >= 65 ? 1 : 0) + (fvgScore >= 65 ? 1 : 0) + (wyckoffScore >= 65 ? 1 : 0)
+directionalBear = (trendScore < 35 ? 1 : 0) + (structureScore < 35 ? 1 : 0) + (liquidityScore < 35 ? 1 : 0) + (obScore < 35 ? 1 : 0) + (fvgScore < 35 ? 1 : 0) + (wyckoffScore < 35 ? 1 : 0)
+confluenceText = directionalBull >= directionalBear ? str.tostring(directionalBull) + "/6 Bullish" : str.tostring(directionalBear) + "/6 Bearish"
+
+if showDashboard and barstate.islast
+    table.clear(dashTable, 0, 0, 1, 11)
+    table.cell(dashTable, 0, 0, "BH-AI ULTIMATE", text_color=color.white, bgcolor=color.new(color.navy, 20), text_size=dashSize)
+    table.cell(dashTable, 1, 0, "v1.0", text_color=color.white, bgcolor=color.new(color.navy, 20), text_size=dashSize)
+
+    table.cell(dashTable, 0, 1, "Trend", text_size=dashSize)
+    table.cell(dashTable, 1, 1, str.tostring(trendScore), bgcolor=scoreColor(trendScore), text_size=dashSize)
+    table.cell(dashTable, 0, 2, "Volume", text_size=dashSize)
+    table.cell(dashTable, 1, 2, str.tostring(volumeScore), bgcolor=scoreColor(volumeScore), text_size=dashSize)
+    table.cell(dashTable, 0, 3, "Risk", text_size=dashSize)
+    table.cell(dashTable, 1, 3, str.tostring(riskScore), bgcolor=scoreColor(riskScore), text_size=dashSize)
+    table.cell(dashTable, 0, 4, "Structure", text_size=dashSize)
+    table.cell(dashTable, 1, 4, str.tostring(structureScore), bgcolor=scoreColor(structureScore), text_size=dashSize)
+    table.cell(dashTable, 0, 5, "Liquidity", text_size=dashSize)
+    table.cell(dashTable, 1, 5, str.tostring(liquidityScore), bgcolor=scoreColor(liquidityScore), text_size=dashSize)
+    table.cell(dashTable, 0, 6, "Order Block", text_size=dashSize)
+    table.cell(dashTable, 1, 6, str.tostring(obScore), bgcolor=scoreColor(obScore), text_size=dashSize)
+    table.cell(dashTable, 0, 7, "FVG", text_size=dashSize)
+    table.cell(dashTable, 1, 7, str.tostring(fvgScore), bgcolor=scoreColor(fvgScore), text_size=dashSize)
+    table.cell(dashTable, 0, 8, "Wyckoff", text_size=dashSize)
+    table.cell(dashTable, 1, 8, wyckoffPhase, bgcolor=scoreColor(wyckoffScore), text_size=dashSize)
+    table.cell(dashTable, 0, 9, "Confluence", text_size=dashSize)
+    table.cell(dashTable, 1, 9, confluenceText, bgcolor=color.new(color.gray, 82), text_size=dashSize)
+    table.cell(dashTable, 0, 10, "AI SCORE", text_color=color.white, bgcolor=color.new(color.navy, 20), text_size=dashSize)
+    table.cell(dashTable, 1, 10, str.tostring(aiScore), text_color=color.white, bgcolor=color.new(color.navy, 20), text_size=dashSize)
+    table.cell(dashTable, 0, 11, "SIGNAL", text_color=color.white, bgcolor=signalColor, text_size=dashSize)
+    table.cell(dashTable, 1, 11, signalText, text_color=color.white, bgcolor=signalColor, text_size=dashSize)
+
+//==================================================
+// ALERT
+//==================================================
+alertcondition(volumeSpike, title="Volume Spike", message="BH-AI : Volume Spike")
+alertcondition(bullishSweep, title="Bullish Liquidity Sweep", message="BH-AI : Bullish Liquidity Sweep")
+alertcondition(bearishSweep, title="Bearish Liquidity Sweep", message="BH-AI : Bearish Liquidity Sweep")
+alertcondition(bullChoch, title="Bullish CHoCH", message="BH-AI : Bullish CHoCH")
+alertcondition(bearChoch, title="Bearish CHoCH", message="BH-AI : Bearish CHoCH")
+alertcondition(aiScore >= 80, title="AI Strong Buy", message="BH-AI : Strong Buy")
+alertcondition(buySignal, title="AI Buy", message="BH-AI : Buy")
+alertcondition(sellSignal, title="AI Sell", message="BH-AI : Sell")
+alertcondition(strongSellSignal, title="AI Strong Sell", message="BH-AI : Strong Sell")
+alertcondition(not na(bullTop), title="Bullish OB Formed", message="BH-AI : Bullish Order Block Formed")
+alertcondition(not na(bearTop), title="Bearish OB Formed", message="BH-AI : Bearish Order Block Formed")
+alertcondition(bullFvgValid, title="Bullish FVG Formed", message="BH-AI : Bullish FVG Formed")
+alertcondition(bearFvgValid, title="Bearish FVG Formed", message="BH-AI : Bearish FVG Formed")
+alertcondition(wyckoffSpring, title="Wyckoff Spring", message="BH-AI : Wyckoff Spring Detected")
+alertcondition(wyckoffUpthrust, title="Wyckoff Upthrust", message="BH-AI : Wyckoff Upthrust Detected")
+
+//==================================================
+// DEBUG
+//==================================================
+plot(trendScore, "Trend Score", color=color.blue, display=display.data_window)
+plot(volumeScore, "Volume Score", color=color.orange, display=display.data_window)
+plot(riskScore, "Risk Score", color=color.fuchsia, display=display.data_window)
+plot(structureScore, "Structure Score", color=color.silver, display=display.data_window)
+plot(liquidityScore, "Liquidity Score", color=color.blue, display=display.data_window)
+plot(obScore, "OB Score", color=color.lime, display=display.data_window)
+plot(fvgScore, "FVG Score", color=color.aqua, display=display.data_window)
+plot(wyckoffScore, "Wyckoff Score", color=color.purple, display=display.data_window)
+plot(aiScore, "AI Score", color=color.white, display=display.data_window)
+plot(structureState, "Structure State", color=color.yellow, display=display.data_window)
